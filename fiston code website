@@ -1,0 +1,263 @@
+from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+import os
+from datetime import datetime
+
+app = Flask(__name__)
+app.config['SECRET_KEY'] = 'vibes-show-secret-key-2024'
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///site.db'
+app.config['UPLOAD_FOLDER'] = 'uploads'
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
+
+# Create upload directories
+os.makedirs(os.path.join(app.config['UPLOAD_FOLDER'], 'movies'), exist_ok=True)
+os.makedirs(os.path.join(app.config['UPLOAD_FOLDER'], 'music'), exist_ok=True)
+
+db = SQLAlchemy(app)
+
+# Database Models
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password = db.Column(db.String(200), nullable=False)
+    location = db.Column(db.String(100), default='Kigali')
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    # Relationships
+    media_items = db.relationship('Media', backref='owner', lazy=True)
+    trades = db.relationship('Trade', backref='user', lazy=True)
+
+class Media(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(200), nullable=False)
+    description = db.Column(db.Text)
+    media_type = db.Column(db.String(20), nullable=False)  # 'movie' or 'music'
+    genre = db.Column(db.String(100))
+    year = db.Column(db.Integer)
+    quality = db.Column(db.String(50))
+    file_path = db.Column(db.String(300))
+    thumbnail_path = db.Column(db.String(300))
+    is_available = db.Column(db.Boolean, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    # Foreign Keys
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    
+    # Relationships
+    trades = db.relationship('Trade', backref='media', lazy=True)
+
+class Trade(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    status = db.Column(db.String(20), default='pending')  # pending, accepted, rejected, completed
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    completed_at = db.Column(db.DateTime)
+    
+    # Foreign Keys
+    offered_media_id = db.Column(db.Integer, db.ForeignKey('media.id'), nullable=False)
+    requested_media_id = db.Column(db.Integer, db.ForeignKey('media.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+
+# Helper functions
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in {'png', 'jpg', 'jpeg', 'gif', 'mp4', 'mp3', 'avi', 'mkv'}
+
+# Routes
+@app.route('/')
+def index():
+    featured_movies = Media.query.filter_by(media_type='movie', is_available=True).limit(4).all()
+    featured_music = Media.query.filter_by(media_type='music', is_available=True).limit(4).all()
+    return render_template('index.html', 
+                         movies=featured_movies, 
+                         music=featured_music,
+                         user=session.get('user'))
+
+@app.route('/movies')
+def movies():
+    movies_list = Media.query.filter_by(media_type='movie', is_available=True).all()
+    return render_template('movies.html', movies=movies_list, user=session.get('user'))
+
+@app.route('/music')
+def music():
+    music_list = Media.query.filter_by(media_type='music', is_available=True).all()
+    return render_template('music.html', music=music_list, user=session.get('user'))
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        username = request.form.get('username')
+        password = request.form.get('password')
+        
+        # Check admin login
+        if username == 'admin' and password == 'mwumvaneza':
+            session['user'] = {
+                'username': 'admin',
+                'email': 'mfiston307@gmail.com',
+                'location': 'Kigali City',
+                'is_admin': True
+            }
+            flash('Welcome back, VIBES SHOW Admin!', 'success')
+            return redirect(url_for('dashboard'))
+        
+        # Check regular user login
+        user = User.query.filter_by(username=username).first()
+        if user and check_password_hash(user.password, password):
+            session['user'] = {
+                'id': user.id,
+                'username': user.username,
+                'email': user.email,
+                'location': user.location,
+                'is_admin': False
+            }
+            flash(f'Welcome back, {user.username}!', 'success')
+            return redirect(url_for('index'))
+        else:
+            flash('Invalid username or password', 'error')
+    
+    return render_template('login.html')
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        username = request.form.get('username')
+        email = request.form.get('email')
+        password = request.form.get('password')
+        location = request.form.get('location', 'Kigali')
+        
+        # Check if user exists
+        if User.query.filter_by(username=username).first():
+            flash('Username already exists', 'error')
+            return redirect(url_for('register'))
+        
+        if User.query.filter_by(email=email).first():
+            flash('Email already registered', 'error')
+            return redirect(url_for('register'))
+        
+        # Create new user
+        new_user = User(
+            username=username,
+            email=email,
+            password=generate_password_hash(password),
+            location=location
+        )
+        
+        db.session.add(new_user)
+        db.session.commit()
+        
+        flash('Registration successful! Please login.', 'success')
+        return redirect(url_for('login'))
+    
+    return render_template('register.html')
+
+@app.route('/dashboard')
+def dashboard():
+    if 'user' not in session:
+        return redirect(url_for('login'))
+    
+    user_media = Media.query.filter_by(user_id=session['user']['id']).all()
+    user_trades = Trade.query.filter_by(user_id=session['user']['id']).all()
+    
+    return render_template('dashboard.html', 
+                         media=user_media, 
+                         trades=user_trades,
+                         user=session['user'])
+
+@app.route('/add_media', methods=['POST'])
+def add_media():
+    if 'user' not in session:
+        return redirect(url_for('login'))
+    
+    title = request.form.get('title')
+    description = request.form.get('description')
+    media_type = request.form.get('media_type')
+    genre = request.form.get('genre')
+    year = request.form.get('year')
+    quality = request.form.get('quality')
+    
+    new_media = Media(
+        title=title,
+        description=description,
+        media_type=media_type,
+        genre=genre,
+        year=year,
+        quality=quality,
+        user_id=session['user']['id']
+    )
+    
+    db.session.add(new_media)
+    db.session.commit()
+    
+    flash('Media added successfully!', 'success')
+    return redirect(url_for('dashboard'))
+
+@app.route('/request_trade', methods=['POST'])
+def request_trade():
+    if 'user' not in session:
+        return jsonify({'error': 'Please login first'}), 401
+    
+    offered_media_id = request.json.get('offered_media_id')
+    requested_media_id = request.json.get('requested_media_id')
+    
+    new_trade = Trade(
+        offered_media_id=offered_media_id,
+        requested_media_id=requested_media_id,
+        user_id=session['user']['id']
+    )
+    
+    db.session.add(new_trade)
+    db.session.commit()
+    
+    return jsonify({'message': 'Trade request sent successfully!'})
+
+@app.route('/api/media')
+def api_media():
+    media_type = request.args.get('type', 'all')
+    
+    if media_type == 'movies':
+        media = Media.query.filter_by(media_type='movie', is_available=True).all()
+    elif media_type == 'music':
+        media = Media.query.filter_by(media_type='music', is_available=True).all()
+    else:
+        media = Media.query.filter_by(is_available=True).all()
+    
+    media_list = []
+    for item in media:
+        media_list.append({
+            'id': item.id,
+            'title': item.title,
+            'description': item.description,
+            'type': item.media_type,
+            'genre': item.genre,
+            'year': item.year,
+            'quality': item.quality,
+            'owner': item.owner.username,
+            'location': item.owner.location
+        })
+    
+    return jsonify(media_list)
+
+@app.route('/logout')
+def logout():
+    session.pop('user', None)
+    flash('You have been logged out successfully', 'success')
+    return redirect(url_for('index'))
+
+# Initialize database
+with app.app_context():
+    db.create_all()
+    
+    # Create admin user if not exists
+    if not User.query.filter_by(username='admin').first():
+        admin_user = User(
+            username='admin',
+            email='mfiston307@gmail.com',
+            password=generate_password_hash('mwumvaneza'),
+            location='Kigali City'
+        )
+        db.session.add(admin_user)
+        db.session.commit()
+
+if __name__ == '__main__':
+    app.run(debug=True, host='0.0.0.0', port=5000)
